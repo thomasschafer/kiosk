@@ -443,23 +443,20 @@ fn collision_disambiguators_with_case(
     let parents: Vec<Vec<OsString>> = repos
         .iter()
         .map(|repo| {
-            repo.path
-                .parent()
-                .map(|parent| {
-                    parent
-                        .components()
-                        .filter_map(|component| match component {
-                            std::path::Component::Normal(value) => Some(value.to_os_string()),
-                            std::path::Component::Prefix(value) => {
-                                Some(value.as_os_str().to_os_string())
-                            }
-                            std::path::Component::RootDir
-                            | std::path::Component::CurDir
-                            | std::path::Component::ParentDir => None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            repo.path.parent().map_or_default(|parent| {
+                parent
+                    .components()
+                    .filter_map(|component| match component {
+                        std::path::Component::Normal(value) => Some(value.to_os_string()),
+                        std::path::Component::Prefix(value) => {
+                            Some(value.as_os_str().to_os_string())
+                        }
+                        std::path::Component::RootDir
+                        | std::path::Component::CurDir
+                        | std::path::Component::ParentDir => None,
+                    })
+                    .collect()
+            })
         })
         .collect();
     let mut result = vec![None; repos.len()];

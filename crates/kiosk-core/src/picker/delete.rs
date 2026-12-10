@@ -462,14 +462,13 @@ pub(crate) fn reconcile_pending(state: &mut AppState, repo_path: &Path) {
         .entries
         .iter()
         .find(|repo| repo.repo.path == repo_path)
-        .map(|repo| {
+        .map_or_default(|repo| {
             repo.repo
                 .worktrees
                 .iter()
                 .map(|worktree| (worktree.path.clone(), worktree.branch.clone()))
                 .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_default();
+        });
     let result = update_pending(state, |entries| {
         entries.retain(|pending| {
             pending.repo_path != repo_path

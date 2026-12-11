@@ -246,14 +246,17 @@ commands! {
     ScrollUp => "scroll_up", "Scroll up a line";
     PageDown => "page_down", "Scroll down a screen";
     PageUp => "page_up", "Scroll up a screen";
-    ScrollTop => "scroll_top", "Scroll to the top";
-    ScrollBottom => "scroll_bottom", "Scroll to the bottom";
+    ScrollTop => "scroll_top", "Scroll to the top of the file";
+    ScrollBottom => "scroll_bottom", "Scroll to the bottom of the file";
     ScrollLeft => "scroll_left", "Scroll long lines left";
     ScrollRight => "scroll_right", "Scroll long lines right";
     NextFile => "next_file", "Show the next file";
-    PreviousFile => "previous_file", "Show the previous file, or the top of this one";
+    PreviousFile => "previous_file", "Show the previous file";
     ToggleFile => "toggle_file", "Collapse or expand the current file";
     ToggleLayout => "toggle_layout", "Switch between unified and side by side";
+    OpenInEditor => "open_in_editor", "Open the file at this line in your editor";
+    Search => "search", "Search the changes";
+    FilterFiles => "filter_files", "Show only the files whose paths match";
     NextRange => "next_range", "Show the next range of changes";
     PreviousRange => "previous_range", "Show the previous range of changes";
     NextTab => "next_tab", "Show the next tab";
@@ -310,7 +313,10 @@ impl Command {
             | Self::NextRange
             | Self::PreviousRange
             | Self::ToggleFile
-            | Self::ToggleLayout => return None,
+            | Self::ToggleLayout
+            | Self::OpenInEditor
+            | Self::Search
+            | Self::FilterFiles => return None,
         })
     }
 }
@@ -538,6 +544,9 @@ impl Default for KeysConfig {
                 ("[", Command::PreviousRange),
                 ("e", Command::ToggleFile),
                 ("s", Command::ToggleLayout),
+                ("o", Command::OpenInEditor),
+                ("/", Command::Search),
+                ("f", Command::FilterFiles),
             ]),
         }
     }
@@ -1004,6 +1013,9 @@ const DIFF: &[Command] = &[
     Command::PreviousRange,
     Command::ToggleFile,
     Command::ToggleLayout,
+    Command::OpenInEditor,
+    Command::Search,
+    Command::FilterFiles,
 ];
 const LIST_NAVIGATION: &[Command] = &[Command::Noop, Command::MoveUp, Command::MoveDown];
 const MODAL: &[Command] = &[Command::Noop, Command::Open, Command::Back];

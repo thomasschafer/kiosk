@@ -59,6 +59,11 @@ wrong.
 - The default range is everything since the merge-base, including uncommitted and untracked
   changes: what the PR would be if you committed now. Narrower ranges are uncommitted
   changes alone and each commit.
+  Everything since the merge-base is only offered when the branch has commits of its own,
+  as otherwise it is the uncommitted changes again.
+- The body shows one file at a time, as lazygit does: scrolling and paging stay in it, and
+  the file keys, the file list and search move between files. It always says which file
+  is showing, and only that file is laid out.
 - Diffs come from the git CLI, as the rest of kiosk does, parsed in Rust. Rust keeps the
   whole diff and sends only the visible rows. Syntax highlighting uses syntect over whole
   files (not hunks, which break multi-line strings and comments), with scopes mapped to the
@@ -200,8 +205,24 @@ Throwaway work that answers a question; record the answer under decisions.
       is reported and the next change tries again; a failed watch is retried after 5 s, and
       then everything is read again, as what changed meanwhile isn't known. The index is
       copied by reading and writing it, as a macOS clone shows up as a change to it.
-- [ ] Open the file at the line in an editor, through a configurable command.
-- [ ] Search within the diff, and filter files.
+- [x] Open the file at the line in an editor: `o` types `[editor] command` (`{file}` and
+      `{line}` filled in, the path quoted for the shell) into a new pane split off the focused
+      pane of the checkout's space, then closes kiosk. Typing it into a shell rather than
+      running it lets `$EDITOR` and aliases work, and leaves the shell when the editor quits.
+      The line is the first changed line on screen, else the first line on screen, else the
+      file's first change, by its number in the file now; a removed line opens at the line in
+      its place. Deleted files, and a branch's files without its checkout, can't be opened.
+- [x] Search within the diff: `/` opens a field in the header; typing finds the text in every
+      line of the range (ignoring case unless the query has a capital), marks the matches and
+      goes to the first at or below the top of the screen. `enter` and `shift+enter` (or the
+      list keys) go round the matches, expanding a collapsed file a match is in, and `esc`
+      ends the search. A new diff of the range, after a change or another range, is searched
+      again.
+- [x] Filter the files shown by their paths: `f` opens a field in the search's place that
+      shows only the files whose paths match, by the picker's fuzzy matching, in the list and
+      the body. `enter` keeps the filter and gives the keys back, `f` edits it again and `esc`
+      drops it. File keys skip the files left out, search only looks in those shown, and a
+      refreshed diff is filtered the same way.
 
 ### 5. Ways in
 
@@ -221,8 +242,8 @@ Throwaway work that answers a question; record the answer under decisions.
 
 Once the diff tab is finished and polished:
 
-- [ ] Drop `experimental_tabs`, document the tab and diff keys in the README, and ship the
-      launcher mods (phase 2's last item).
+- [ ] Drop `experimental_tabs`, document the tab and diff keys and `[editor]` in the
+      README, and ship the launcher mods (phase 2's last item).
 - [ ] Record the README preview again (`scripts/app-sandbox/run.sh record`): the
       repository and branch pickers, then the diff tab. Show the whole window scaled up, as
       on a smaller screen, rather than cropped, so it reads on small displays; and record once

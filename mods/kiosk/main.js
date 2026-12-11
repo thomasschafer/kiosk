@@ -23,7 +23,7 @@ const TITLE = "Kiosk";
 const VERSION = "0.8.0";
 const REPOSITORY = "github.com/thomasschafer/kiosk";
 // The protocol this mod speaks; the picker refuses a different one.
-const PROTOCOL = 6;
+const PROTOCOL = 7;
 
 // The dialog's share of the window, as mod.json opens it. Kiosk draws its own panel inside
 // it (mod.json's frame is none): hung from the top, and as tall as what it shows, so a short
@@ -245,7 +245,7 @@ function viewportFor(height, toast, tabbed) {
     help: fit(panel - TITLE_BAR - BORDER - BAR - BORDER - (toast ? NOTICE : 0) - 2 * PAD, HELP_ROW, 4, 18),
     scan_warnings: fit(panel - TITLE_BAR - BORDER - 2 * PAD - BORDER - FOOTER, WARNING_ROW, 2, 8),
     // The diff tab fills the dialog: its tab bar, header and footer, then rows.
-    diff: fit(panel - TAB_BAR - DIFF_HEADER - BORDER - FOOTER - 2 * PAD, DIFF_ROW, 1, 500),
+    diff: fit(panel - TAB_BAR - DIFF_HEADER - BORDER - FOOTER - PAD, DIFF_ROW, 1, 500),
   };
 }
 
@@ -257,8 +257,9 @@ function sideBySideFits(width) {
 // What each syntax tone looks like in the app's theme, by the tone names the picker sends.
 function syntaxColor(t, tone) {
   switch (tone) {
+    // The theme's dimmest grey all but disappears behind code, so comments are a step up.
     case "comment":
-      return t.dim;
+      return t.muted;
     case "keyword":
       return t.ansi5;
     case "string":
@@ -326,9 +327,13 @@ function toneColor(t, tone) {
 
 // `spans` ([text, tone] pairs) split where the changed words `changed` ([start, length, ...]
 // in characters) begin and end, each piece with whether it is changed.
-function markChanged(spans, changed) {
+function markChanged(spans, changed, stride = 2) {
+  // What marks the column: false, or with `stride` 3 (`[start, length, current, ...]`), the
+  // mark's third value plus one, so a current match is told apart.
   const isChanged = (at) => {
-    for (let k = 0; k < changed.length; k += 2) if (at >= changed[k] && at < changed[k] + changed[k + 1]) return true;
+    for (let k = 0; k < changed.length; k += stride) {
+      if (at >= changed[k] && at < changed[k] + changed[k + 1]) return stride === 3 ? changed[k + 2] + 1 : true;
+    }
     return false;
   };
   const pieces = [];
@@ -384,7 +389,10 @@ function keyLabel(key) {
     const arrows = { up: "↑", down: "↓", left: "←", right: "→" };
     // Other named keys are capitalised as keyboards print them: F1, Home, PageUp.
     const capitalised = { pageup: "PageUp", pagedown: "PageDown" }[rest] ?? rest.charAt(0).toUpperCase() + rest.slice(1);
-    const base = names[rest] ?? arrows[rest.toLowerCase()] ?? (rest.length === 1 ? rest.toUpperCase() : capitalised);
+    // A letter on its own is written as it is typed, so `n` doesn't read as shift+n; after a
+    // modifier it is a capital, as the app writes chords (⌃H), the shift shown when it's held.
+    const letter = rest.length === 1 && (out ? rest.toUpperCase() : rest);
+    const base = names[rest] ?? arrows[rest.toLowerCase()] ?? (letter || capitalised);
     return out + base;
   }).join("/");
 }
@@ -830,8 +838,10 @@ export default class Kiosk extends View {
       sideRow(`kiosk-range-${i}`, i === d.range, () => this.send({ t: "diff", click: { on: "range", index: i } }),
         v_flex().min_w(0).flex_1()
           .child(div().truncate().text_color(t.foreground).child(range.label))
-          .child(div().truncate().text_size(11.5).text_color(t.dim).child(range.detail))).h(40));
-    const files = d.files.map((file, i) => {
+          .when(range.detail !== null, (el) => el.child(div().truncate().text_size(11.5).text_color(t.dim).child(range.detail))))
+        .when(range.detail !== null, (el) => el.h(40)));
+    const files = d.files.flatMap((file, i) => {
+      if (file.hidden) return [];
       const slash = file.path.lastIndexOf("/");
       return sideRow(`kiosk-file-${i}`, i === d.current_file, () => this.send({ t: "diff", click: { on: "file", index: i } }),
         div().flex_none().w(14).text_size(11).font_semibold().text_color(changeColor(t, file.change)).child(file.change.charAt(0).toUpperCase()),
@@ -844,13 +854,17 @@ export default class Kiosk extends View {
     });
     const sidebar = v_flex().id("kiosk-diff-sidebar").w(SIDEBAR).flex_none().h_full().min_h(0).p(PAD).border_r_1().border_color(t.border).overflow_y_scrollbar()
       .when(ranges.length > 0, (el) => el.child(label("Ranges")).children(ranges))
-      .when(files.length > 0, (el) => el.child(label(`Files · ${files.length}`)).children(files));
+      .when(d.files.length > 0, (el) => el.child(label(d.filter ? `Files · ${d.filter.shown} of ${d.filter.total}` : `Files · ${d.files.length}`)).children(files));
     const header = h_flex().h(DIFF_HEADER).flex_none().px(EDGE).gap(10).items_center().border_b_1().border_color(t.border)
       .child(icon(t, "git-branch", t.muted, ICON))
       .child(div().min_w(0).truncate().text_size(14).font_semibold().child(d.title))
       .when(!!d.subtitle, (el) => el.child(div().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(d.subtitle)))
-      .when(!!d.notice, (el) => el.child(div().flex_1()).child(h_flex().min_w(0).gap(8).items_center().text_size(12.5).text_color(t.blocked)
-        .child(div().flex_none().size(7).rounded(4).bg(t.blocked)).child(div().min_w(0).truncate().child(d.notice))));
+      .child(div().flex_1())
+      // A notice, such as why a file didn't open, shows beside an open field, which keeps its width.
+      .when(!!d.notice, (el) => el.child(h_flex().min_w(0).gap(8).items_center().text_size(12.5).text_color(t.blocked)
+        .child(div().flex_none().size(7).rounded(4).bg(t.blocked)).child(div().min_w(0).truncate().child(d.notice))))
+      .when(!!d.search, (el) => el.child(this.diffSearch(t, d.search)))
+      .when(!d.search && !!d.filter, (el) => el.child(this.diffFilter(t, d.filter)));
     const main = d.message
       ? v_flex().flex_1().h_full().items_center().justify_center().gap(6)
         .child(h_flex().gap(10).items_center().when(d.message.busy, (el) => el.child(spinner(t, t.accent, 14)))
@@ -866,13 +880,35 @@ export default class Kiosk extends View {
       .child(this.footer(t, d.hints));
   }
 
+  // The diff tab's search field, with how many matches there are and which is current.
+  diffSearch(t, search) {
+    const count = search.count === 0
+      ? (search.query.before || search.query.after ? "No matches" : "")
+      : `${search.current === null ? "-" : search.current + 1} of ${search.count}`;
+    return h_flex().id("kiosk-diff-search").w(340).flex_none().h(30).px(10).gap(8).items_center().rounded(7)
+      .border_1().border_color(t.accent).bg(t.background)
+      .child(icon(t, "search", t.muted, 14))
+      .child(h_flex().flex_1().min_w(0).items_center().overflow_hidden().child(queryText(t, search.query, search.placeholder, true, 13)))
+      .when(count !== "", (el) => el.child(div().flex_none().text_size(12).text_color(search.count === 0 ? t.blocked : t.muted).child(count)));
+  }
+
+  // The diff tab's file filter: a field while it is typed, and kept, a quieter one saying
+  // what it filters by.
+  diffFilter(t, filter) {
+    return h_flex().id("kiosk-diff-filter").w(340).flex_none().h(30).px(10).gap(8).items_center().rounded(7)
+      .border_1().border_color(filter.editing ? t.accent : t.border).bg(filter.editing ? t.background : tint(t.foreground, 0.04))
+      .child(icon(t, "folder", t.muted, 14))
+      .child(h_flex().flex_1().min_w(0).items_center().overflow_hidden().child(queryText(t, filter.query, filter.placeholder, filter.editing, 13)))
+      .child(div().flex_none().text_size(12).text_color(filter.shown === 0 ? t.blocked : t.muted).child(`${filter.shown} of ${filter.total} files`));
+  }
+
   // The rows on screen: headers and notes across the whole width, and code in one pane, or
   // two side by side.
   diffBody(t, d) {
     const body = d.body;
     const count = body.rows.length;
     // One code line, as a pane draws it, from a `line` row or a side of a `pair` row.
-    const side = ([kind, oldNumber, newNumber, text, runs, wide, changed]) => ({ kind, oldNumber, newNumber, text, runs, wide, changed });
+    const side = ([kind, oldNumber, newNumber, text, runs, wide, changed, found]) => ({ kind, oldNumber, newNumber, text, runs, wide, changed, found });
     const left = new Array(count).fill(null);
     const right = new Array(count).fill(null);
     const across = [];
@@ -881,8 +917,10 @@ export default class Kiosk extends View {
       switch (row[0]) {
         case "file": {
           const file = d.files[row[1]];
+          // The header is the first row, right under the tab's own, so it needs no line of its
+          // own above; one below sets it apart from the code.
           across.push(at(i).id(`kiosk-diff-file-${row[1]}`).px(10).flex().items_center().gap(10).cursor_pointer()
-            .bg(tint(t.foreground, 0.05)).border_t_1().border_color(t.border)
+            .bg(tint(t.foreground, 0.05)).border_b_1().border_color(t.border)
             .on_click((_e, cx) => { cx.stop_propagation(); this.send({ t: "diff", click: { on: "toggle", index: row[1] } }); })
             .child(icon(t, file.collapsed ? "chevron-right" : "chevron-down", t.dim, 12))
             .child(div().flex_none().text_size(12.5).font_semibold().text_color(t.foreground).child(file.path))
@@ -918,16 +956,20 @@ export default class Kiosk extends View {
           cx.notify();
         }
       });
+    // The panes fill the body, so the line between them runs its whole height.
     const panes = body.side_by_side
-      ? h_flex().absolute().top(0).left(0).right(0).h(height).gap(1)
-        .child(this.codePane(t, d.tones, left, ["oldNumber"], height).border_r_1().border_color(t.border))
-        .child(this.codePane(t, d.tones, right, ["newNumber"], height))
-      : h_flex().absolute().top(0).left(0).right(0).h(height).child(this.codePane(t, d.tones, left, ["oldNumber", "newNumber"], height));
-    return div().id("kiosk-diff-body").relative().flex_1().h_full().min_w(0).overflow_hidden().py(PAD)
+      ? h_flex().absolute().top(0).left(0).right(0).bottom(0).gap(1)
+        .child(this.codePane(t, d.tones, left, ["oldNumber"]).border_r_1().border_color(t.border))
+        .child(this.codePane(t, d.tones, right, ["newNumber"]))
+      : h_flex().absolute().top(0).left(0).right(0).bottom(0).child(this.codePane(t, d.tones, left, ["oldNumber", "newNumber"]));
+    // Code sits on the terminal's background, as in an editor: in a dark theme it is darker
+    // than the panel round it, which gives the text and the changes more to stand out from.
+    // The first row starts at the body's top edge; only its foot keeps some room.
+    return div().id("kiosk-diff-body").relative().flex_1().h_full().min_w(0).overflow_hidden().pb(PAD).bg(t.background)
       .font_family(settings().font_family).text_size(12.5)
       .on_scroll_wheel((e, cx) => this.diffScroll(e, cx))
-      .child(div().relative().w_full().h(height).child(probe).child(panes).children(across))
-      .when(body.total > count, (el) => el.child(this.thumb(t, body.offset, count, body.total, height, PAD)));
+      .child(div().relative().w_full().h_full().child(probe).child(panes).children(across))
+      .when(body.total > count, (el) => el.child(this.thumb(t, body.offset, count, body.total, height, 0)));
   }
 
   // One pane of code: the lines in `lines`, their runs' tones indexing `tones` (by row, null for none), their numbers in the
@@ -935,7 +977,7 @@ export default class Kiosk extends View {
   // characters and spaces elsewhere, stacked so a monospace font lines them up: far fewer
   // elements than one per run. Lines with characters wider or narrower than a column are
   // drawn on their own.
-  codePane(t, tones, lines, numbers, height) {
+  codePane(t, tones, lines, numbers) {
     const code = numbers.length * GUTTER + SIGN;
     const columns = numbers.map(() => []);
     const signs = [];
@@ -950,14 +992,23 @@ export default class Kiosk extends View {
       signs.push(line && line.kind !== " " ? line.kind : "");
       if (!line) return;
       const color = line.kind === "+" ? t.ansi2 : t.ansi1;
-      if (line.kind !== " ") boxes.push(row(i).bg(tint(color, dark ? 0.14 : 0.12)));
-      const mark = tint(color, dark ? 0.32 : 0.28);
+      if (line.kind !== " ") boxes.push(row(i).bg(tint(color, dark ? 0.2 : 0.16)));
+      const mark = tint(color, dark ? 0.42 : 0.34);
       // A wide line's characters aren't a column each, so its changed words are marked in
       // its own text below rather than by position.
       if (line.changed && this.column && !line.wide) {
         for (let k = 0; k < line.changed.length; k += 2) {
           boxes.push(div().absolute().top(i * DIFF_ROW).h(DIFF_ROW).left(code + line.changed[k] * this.column)
             .w(line.changed[k + 1] * this.column).rounded(2).bg(mark));
+        }
+      }
+      // What the search found, under the text like changed words, the current match strongest.
+      if (line.found && this.column && !line.wide) {
+        for (let k = 0; k < line.found.length; k += 3) {
+          const current = line.found[k + 2] === 1;
+          boxes.push(div().absolute().top(i * DIFF_ROW).h(DIFF_ROW).left(code + line.found[k] * this.column)
+            .w(line.found[k + 1] * this.column).rounded(2).bg(tint(t.ansi3, current ? 0.55 : 0.3))
+            .when(current, (el) => el.border_1().border_color(t.ansi3)));
         }
       }
       const spans = [];
@@ -972,9 +1023,13 @@ export default class Kiosk extends View {
         }
       }
       if (line.wide) {
+        // Matches are marked in place of changed words, as one line can't show both here.
+        const pieces = line.found ? markChanged(spans, line.found, 3) : markChanged(spans, line.changed ?? []);
+        const marked = (value) => !line.found ? mark : tint(t.ansi3, value === 2 ? 0.55 : 0.3);
         wideRows.push(row(i).pl(code).flex().whitespace_nowrap().overflow_hidden()
-          .children(markChanged(spans, line.changed ?? []).map(([span, tone, changed]) =>
-            div().flex_none().text_color(syntaxColor(t, tone)).when(changed, (el) => el.bg(mark).rounded(2)).child(span))));
+          .children(pieces.map(([span, tone, changed]) =>
+            div().flex_none().text_color(syntaxColor(t, tone)).when(!!changed, (el) => el.bg(marked(changed)).rounded(2))
+              .when(!!line.found && changed === 2, (el) => el.border_1().border_color(t.ansi3)).child(span))));
         return;
       }
       let column = 0;
@@ -988,7 +1043,7 @@ export default class Kiosk extends View {
     const text = (rows, left, width, color, right = false) =>
       div().absolute().top(0).left(left).w(width).line_height(`${DIFF_ROW}px`).whitespace_nowrap().text_color(color)
         .when(right, (el) => el.text_right().pr(8)).child(rows.join("\n"));
-    return div().relative().flex_1().min_w(0).h(height).overflow_hidden()
+    return div().relative().flex_1().min_w(0).h_full().overflow_hidden()
       .children(boxes)
       .children(columns.map((rows, c) => text(rows, c * GUTTER, GUTTER, t.dim, true)))
       .child(text(signs, numbers.length * GUTTER, SIGN, t.muted))
@@ -1151,7 +1206,9 @@ export default class Kiosk extends View {
     const name = h_flex().flex_none().max_w("60%").min_w(0).items_center().text_size(13.5)
       .when(!!remote, (el) => el.child(div().flex_none().text_color(t.dim).child(`${remote?.name}/`)))
       .child(h_flex().min_w(0).overflow_hidden().whitespace_nowrap().text_color(remote ? t.foreground : toneColor(t, r.name.tone)).when(selected, (el) => el.font_medium())
-        .children(marked(r.name.text, r.matches, t.accent)));
+        .children(marked(r.name.text, r.matches, t.accent)))
+      .when(!!r.qualifier, (el) => el.child(h_flex().flex_none().ml(5).whitespace_nowrap().text_color(toneColor(t, r.qualifier?.tone))
+        .children(marked(r.qualifier?.text ?? "", r.qualifier?.matches ?? [], t.accent))));
     return h_flex().id(`kiosk-row-${id}`).h(ROW).flex_none().px(INSET).rounded(7).gap(ICON_GAP).items_center().cursor_pointer()
       .when(selected, (el) => el.bg(selectedFill(t)))
       .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))

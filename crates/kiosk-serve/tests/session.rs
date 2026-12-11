@@ -14,7 +14,10 @@ use kiosk_core::{
         Opened,
         mock::{BackendCall, MockBackend},
     },
-    config::{CoreConfig, LoadedConfig, NoExtension, SearchDirEntry},
+    config::{
+        CoreConfig, EditorConfig, LoadedConfig, NoExtension, SearchDirEntry,
+        on_open::OnOpenPaneDirection,
+    },
     git::{GitProvider, Repo, mock::MockGitProvider},
     product::TEST_PRODUCT,
     tabs::TabId,
@@ -690,8 +693,12 @@ fn the_diff_tab_shows_a_checkouts_changes_and_moves_through_them() {
         .map(|file| file["path"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(files, ["a.rs", "b.rs"]);
-    assert_eq!(body["ranges"][0]["label"], "All changes");
-    assert_eq!(body["ranges"][1]["label"], "Uncommitted");
+    // Without commits of its own, everything since the base would only repeat what's
+    // uncommitted.
+    assert_eq!(
+        body["ranges"],
+        json!([{ "label": "Uncommitted", "detail": null }])
+    );
     assert_eq!(body["body"]["rows"][0], json!(["file", 0]));
     assert_eq!(body["body"]["rows"].as_array().unwrap().len(), 3);
     let line = &body["body"]["rows"][2];
@@ -869,4 +876,210 @@ fn preferences_kiosk_cant_read_are_reported_and_never_saved_over() {
         std::fs::read_to_string(&preferences).unwrap(),
         "diff_layout = \"sideways\"\n"
     );
+}
+
+/// A checkout with an uncommitted second line in `a.rs`, and a diff tab start for it with
+/// `editor` in the config.
+fn editor_start(
+    root: &Path,
+    editor: Option<EditorConfig>,
+    backend: Arc<MockBackend>,
+) -> Start<MockBackend, NoExtension> {
+    let repo = root.join("work");
+    std::fs::create_dir(&repo).unwrap();
+    kiosk_core::git::test_fixtures::init_test_repo(&repo);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    kiosk_core::git::test_fixtures::run_test_git(&repo, &["add", "a.rs"]);
+    kiosk_core::git::test_fixtures::run_test_git(&repo, &["commit", "-q", "-m", "a"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\nfn more() {}\n").unwrap();
+    let mut start = Start {
+        current_cwd: Some(repo),
+        tab: TabId::Diff,
+        ..two_repo_start(root, backend)
+    };
+    start.loaded.core.editor = editor;
+    start
+}
+
+fn hx() -> EditorConfig {
+    EditorConfig {
+        command: "hx {file}:{line}".into(),
+        direction: OnOpenPaneDirection::Down,
+    }
+}
+
+/// Waits for the diff tab to show its rows, then presses `o`.
+fn open_in_editor(client: &mut Client) {
+    client.send(&json!({ "t": "viewport", "list": 10, "bases": 5, "help": 10, "scan_warnings": 5, "diff": 10, "side_by_side": true }));
+    client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["body"]["rows"].is_array())
+    });
+    client.key("o", Some("o"));
+}
+
+#[test]
+fn o_opens_the_file_at_the_change_in_the_editor_beside_the_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = mock_backend();
+    backend
+        .run_beside_results
+        .lock()
+        .unwrap()
+        .push_back(Ok(Opened {
+            warning: Some("on_open: pane 1 split failed: too small".into()),
+        }));
+    backend.notify_results.lock().unwrap().push_back(Ok(()));
+    let start = editor_start(root.path(), Some(hx()), Arc::clone(&backend));
+    let (mut client, session, _) = connect(move || start);
+    open_in_editor(&mut client);
+    assert_eq!(client.end(), json!({ "t": "exit", "outcome": "opened" }));
+    session.join().unwrap().unwrap();
+
+    let calls = backend.calls();
+    let Some(BackendCall::RunBeside {
+        checkout,
+        command,
+        direction,
+    }) = calls
+        .iter()
+        .find(|call| matches!(call, BackendCall::RunBeside { .. }))
+    else {
+        panic!("the editor didn't open: {calls:?}");
+    };
+    assert!(checkout.ends_with("work"), "{}", checkout.display());
+    assert_eq!(
+        *command,
+        hx().command_for(&checkout.join("a.rs"), 2).unwrap()
+    );
+    assert_eq!(*direction, OnOpenPaneDirection::Down);
+    assert!(calls.contains(&BackendCall::Notify {
+        title: TEST_PRODUCT.name.into(),
+        body: "on_open: pane 1 split failed: too small".into(),
+    }));
+}
+
+#[test]
+fn without_an_editor_or_when_it_cannot_open_the_diff_tab_says_why_and_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let start = editor_start(root.path(), None, mock_backend());
+    let (mut client, session, _) = connect(move || start);
+    open_in_editor(&mut client);
+    let view = client
+        .view_until(|view| tab_body(view, "diff").is_some_and(|body| body["notice"].is_string()));
+    let notice = view["body"]["notice"].as_str().unwrap();
+    assert!(notice.contains("set the [editor] command"), "{notice}");
+    client.key("j", Some("j"));
+    client.view_until(|view| tab_body(view, "diff").is_some_and(|body| body["notice"].is_null()));
+    client.key("escape", None);
+    assert_eq!(client.end()["outcome"], "quit");
+    session.join().unwrap().unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let backend = mock_backend();
+    backend
+        .run_beside_results
+        .lock()
+        .unwrap()
+        .push_back(Err(kiosk_core::backend::mock::MockError("no pane".into())));
+    let start = editor_start(root.path(), Some(hx()), backend);
+    let (mut client, session, _) = connect(move || start);
+    open_in_editor(&mut client);
+    let view = client
+        .view_until(|view| tab_body(view, "diff").is_some_and(|body| body["notice"].is_string()));
+    assert_eq!(view["body"]["notice"], "Couldn't open the file: no pane");
+    client.key("escape", None);
+    assert_eq!(client.end()["outcome"], "quit");
+    session.join().unwrap().unwrap();
+}
+
+#[test]
+fn slash_searches_the_diff_marking_matches_and_esc_ends_the_search() {
+    let root = tempfile::tempdir().unwrap();
+    let start = editor_start(root.path(), None, mock_backend());
+    let (mut client, session, _) = connect(move || start);
+    client.send(&json!({ "t": "viewport", "list": 10, "bases": 5, "help": 10, "scan_warnings": 5, "diff": 10, "side_by_side": true }));
+    client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["body"]["rows"].is_array())
+    });
+    client.key("/", Some("/"));
+    client.type_text("more");
+    let view = client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| {
+            body["search"]["query"]["before"] == "more" && body["search"]["count"] == 1
+        })
+    });
+    let body = &view["body"];
+    assert_eq!(body["search"]["query"]["before"], "more");
+    assert_eq!(body["search"]["current"], 0);
+    let rows = body["body"]["rows"].as_array().unwrap();
+    let found: Vec<_> = rows
+        .iter()
+        .filter(|row| row[0] == "line" && !row[8].is_null())
+        .map(|row| (row[4].clone(), row[8].clone()))
+        .collect();
+    assert_eq!(found, [(json!("fn more() {}"), json!([3, 4, 1]))]);
+    // Keys type into the search while it is open, rather than acting on the tab.
+    client.key("o", Some("o"));
+    client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["search"]["query"]["before"] == "moreo")
+    });
+    client.key("escape", None);
+    client.view_until(|view| tab_body(view, "diff").is_some_and(|body| body["search"].is_null()));
+    client.key("escape", None);
+    assert_eq!(client.end()["outcome"], "quit");
+    session.join().unwrap().unwrap();
+}
+
+#[test]
+fn f_filters_the_diffs_files_and_enter_keeps_the_filter() {
+    let root = tempfile::tempdir().unwrap();
+    let search_dir = root.path().to_path_buf();
+    let repo = root.path().join("work");
+    std::fs::create_dir(&repo).unwrap();
+    kiosk_core::git::test_fixtures::init_test_repo(&repo);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "fn b() {}\n").unwrap();
+    let (mut client, session, _) = connect(move || Start {
+        current_cwd: Some(repo),
+        tab: TabId::Diff,
+        ..two_repo_start(&search_dir, mock_backend())
+    });
+    client.send(&json!({ "t": "viewport", "list": 10, "bases": 5, "help": 10, "scan_warnings": 5, "diff": 10, "side_by_side": true }));
+    client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["body"]["rows"].is_array())
+    });
+    client.key("f", Some("f"));
+    client.type_text("zz");
+    let view = client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["filter"]["query"]["before"] == "zz")
+    });
+    assert_eq!(view["body"]["message"]["text"], "No files match the filter");
+    client.key("backspace", None);
+    client.key("backspace", None);
+    client.type_text("b");
+    let view = client
+        .view_until(|view| tab_body(view, "diff").is_some_and(|body| body["filter"]["shown"] == 1));
+    let body = &view["body"];
+    assert_eq!(body["filter"]["total"], 2);
+    assert_eq!(body["filter"]["editing"], true);
+    assert_eq!(body["files"][0]["hidden"], true);
+    assert_eq!(body["files"][1]["hidden"], false);
+    assert_eq!(body["current_file"], 1);
+    assert_eq!(body["body"]["rows"][0], json!(["file", 1]));
+
+    client.key("enter", None);
+    client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["filter"]["editing"] == false)
+    });
+    // Keys act on the tab again, the filter kept: `f` opens it to edit rather than typing.
+    client.key("f", Some("f"));
+    let view = client.view_until(|view| {
+        tab_body(view, "diff").is_some_and(|body| body["filter"]["editing"] == true)
+    });
+    assert_eq!(view["body"]["filter"]["query"]["before"], "b");
+    client.key("escape", None);
+    client.view_until(|view| tab_body(view, "diff").is_some_and(|body| body["filter"].is_null()));
+    client.key("escape", None);
+    assert_eq!(client.end()["outcome"], "quit");
+    session.join().unwrap().unwrap();
 }

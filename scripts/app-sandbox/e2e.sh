@@ -345,7 +345,9 @@ printf 'untracked\n' >"$folder/notes.txt"
 sb "do" mod.open '{"name":"kiosk-diff"}' >/dev/null
 wait_view '.screen == "diff" and (.body.rows | length) > 0'
 [[ $(last_view | jq -c '[.files[].path]') == '["main.rs","notes.txt"]' ]] || fail "unexpected files"
-[[ $(last_view | jq -r '.ranges[0].label') == "All changes" ]] || fail "the first range isn't all changes"
+# On main itself there are no commits of its own, so all the changes would repeat what's
+# uncommitted, and only that is offered.
+[[ $(last_view | jq -c '[.ranges[].label]') == '["Uncommitted"]' ]] || fail "unexpected ranges"
 # The changed line is highlighted: its string is in the string tone.
 # Rows come before their highlighting, so wait for the string tone to arrive. The `$`s are
 # jq's, so the single quotes are meant.
@@ -360,10 +362,11 @@ printf 'live\n' >"$folder/live.txt"
 wait_view '[.files[].path] | index("live.txt") != null'
 rm "$folder/live.txt"
 wait_view '[.files[].path] | index("live.txt") == null'
+# One file shows at a time: `n` shows the next on its own, and `p` goes back.
 sb key n
-wait_view '.current_file == 1'
-sb key bracketright
-wait_view '.range == 1 and .ranges[1].label == "Uncommitted"'
+wait_view '.current_file == 1 and ([.body.rows[] | select(.[0] == "file") | .[1]] == [1])'
+sb key p
+wait_view '.current_file == 0 and .body.rows[0] == ["file", 0]'
 sb key s
 wait_view '.body.side_by_side and ([.body.rows[] | select(.[0] == "pair")] | length) > 0'
 # The changed word in the edited line is marked on both sides.
@@ -372,6 +375,31 @@ sleep 0.5
 sb shot "$shots/diff-side-by-side.png" >/dev/null
 sb key s
 wait_view '.body.side_by_side == false'
+# `/` searches: the edited line's match is marked and current, and enter goes round to it again.
+sb key slash
+wait_view '.search != null'
+sb type changed
+wait_view '.search.count == 1 and .search.current == 0 and
+  ([.body.rows[] | select(.[0] == "line" and .[8] != null) | .[8]] == [[13, 7, 1]])'
+sb key Return
+wait_view '.search.current == 0'
+sleep 0.5
+sb shot "$shots/diff-search.png" >/dev/null
+sb key Escape
+wait_view '.search == null'
+# `f` filters the files by path; enter keeps the filter, and `f` then `esc` drops it.
+sb key f
+sb type notes
+wait_view '.filter.shown == 1 and .filter.total == 2 and ([.files[] | select(.hidden | not) | .path] == ["notes.txt"])
+  and ([.body.rows[] | select(.[0] == "file") | .[1]] == [1])'
+sb key Return
+wait_view '.filter.editing == false'
+sleep 0.5
+sb shot "$shots/diff-filter.png" >/dev/null
+sb key f
+wait_view '.filter.editing'
+sb key Escape
+wait_view '.filter == null and ([.files[] | select(.hidden)] | length) == 0'
 sb key ctrl+h
 wait_view '.overlay.kind == "help" and .overlay.entries[0].name == "diff"'
 sb shot "$shots/diff-help.png" >/dev/null
@@ -379,6 +407,27 @@ sb key Escape
 wait_view '.overlay == null'
 sb key Escape
 wait_closed
+
+check "o opens the current file at its change in the [editor], in a pane beside the checkout's"
+marker=$HOME/sb/editor
+rm -f "$marker"
+printf 'search_dirs = ["~/code"]\nexperimental_tabs = true\n\n[editor]\ncommand = "echo {file}:{line} > %s"\n' \
+  "$marker" >"$config"
+space_terminals() {
+  sb ls | jq --arg folder "$folder" '[.spaces[] | select(.folder == $folder) | .tabs[].terminals[]] | length'
+}
+before=$(space_terminals)
+: >"$trace"
+sb "do" mod.open '{"name":"kiosk-diff"}' >/dev/null
+wait_view '.screen == "diff" and (.body.rows | length) > 0'
+sleep 0.7
+sb key o
+wait_closed
+for _ in $(seq 100); do [[ -s $marker ]] && break; sleep 0.1; done
+[[ $(cat "$marker" 2>/dev/null) == "$folder/main.rs:3" ]] ||
+  fail "the editor command was not typed for main.rs at its changed line: $(cat "$marker" 2>/dev/null)"
+[[ $(space_terminals) == $((before + 1)) ]] || fail "the editor did not open in a pane beside the checkout's"
+sb shot "$shots/diff-editor.png" >/dev/null
 printf 'search_dirs = ["~/code"]\n' >"$config"
 
 check "without a config, the setup wizard writes one and the picker starts"

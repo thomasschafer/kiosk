@@ -14,16 +14,18 @@ use std::{
 };
 
 use anyhow::bail;
+use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 
 use super::{
-    Commit, FileContent, FileDiff, Highlighted, LineKind, Range, Target, pairs,
+    Commit, FileContent, FileDiff, Highlighted, Hunk, LineKind, Range, Target, pairs,
+    search::{self, Found},
     watch::{Places, Watch},
 };
 use crate::{
     config::keys::{BindingMode, KeysConfig},
     keyboard::Action,
     preferences::DiffLayout,
-    state::HelpOverlayState,
+    state::{HelpOverlayState, TextInput},
 };
 
 /// How long changes must settle before the diff is read again, so a burst of saves or a
@@ -120,6 +122,8 @@ pub struct ShownFile {
     /// For each hunk, each line's words changed from its partner, once the worker has
     /// compared them alongside highlighting.
     pub changes: Option<LineChanges>,
+    /// Left out by the file filter.
+    pub hidden: bool,
 }
 
 /// For each hunk of a file, each line's changed words (see [`pairs::changed_lines`]).
@@ -229,6 +233,54 @@ pub enum DiffAction {
     SelectRange(usize),
     /// Collapse or expand file `n`, or with `None` the file at the top of the screen.
     ToggleFile(Option<usize>),
+}
+
+/// Searching the range for text, while the search field is open.
+#[derive(Debug, Default)]
+pub struct Search {
+    pub input: TextInput,
+    /// Every match in the range showing, in order.
+    pub found: Vec<Found>,
+    /// The match the person is on.
+    pub current: Option<usize>,
+}
+
+impl Search {
+    /// The matches in a line, by its file, hunk and place in the hunk, each with whether it
+    /// is the current one.
+    pub fn in_line(&self, line: (usize, usize, usize)) -> impl Iterator<Item = (&Found, bool)> {
+        let start = self.found.partition_point(|found| found.line_key() < line);
+        self.found[start..]
+            .iter()
+            .enumerate()
+            .take_while(move |(_, found)| found.line_key() == line)
+            .map(move |(index, found)| (found, self.current == Some(start + index)))
+    }
+}
+
+/// Showing only the files whose paths match what is typed.
+#[derive(Debug, Default)]
+pub struct FileFilter {
+    pub input: TextInput,
+    /// Whether keys go to the field, rather than the filter only being kept.
+    pub editing: bool,
+}
+
+impl FileFilter {
+    /// What the files are filtered by, or `None` when nothing is typed.
+    fn query(&self) -> Option<&str> {
+        Some(self.input.text.as_str()).filter(|query| !query.is_empty())
+    }
+}
+
+/// A file to open in an editor, at a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The checkout the file is in.
+    pub checkout: PathBuf,
+    pub file: PathBuf,
+    /// From 1, in the file as it is now.
+    pub line: u32,
 }
 
 /// Background work that reports on a channel, stopped when dropped.
@@ -453,6 +505,12 @@ pub struct DiffTab {
     changes: Option<Changes>,
     /// Reading the diff again after changes.
     refresh: Option<Refresh>,
+    /// Why the file couldn't be opened in an editor, until the person does something else.
+    open_error: Option<String>,
+    /// The search, while its field is open.
+    pub search: Option<Search>,
+    /// The file filter, while it is typed or kept.
+    pub filter: Option<FileFilter>,
 }
 
 #[derive(Debug)]
@@ -545,6 +603,9 @@ impl DiffTab {
             refresh_error: None,
             changes: None,
             refresh: None,
+            open_error: None,
+            search: None,
+            filter: None,
         }
     }
 
@@ -569,6 +630,7 @@ impl DiffTab {
     }
 
     pub fn toggle_layout(&mut self) {
+        self.open_error = None;
         self.layout = self.layout.toggled();
         self.lay_out_again();
     }
@@ -682,11 +744,17 @@ impl DiffTab {
         }
     }
 
-    /// Why the tab isn't showing the latest changes, if it may not be.
+    /// Why opening a file failed, or why the tab isn't showing the latest changes, if it may
+    /// not be.
     pub fn notice(&self) -> Option<String> {
-        self.watch_error
+        self.open_error
             .as_ref()
-            .map(|error| format!("Not following changes: {error}"))
+            .map(|error| format!("Couldn't open the file: {error}"))
+            .or_else(|| {
+                self.watch_error
+                    .as_ref()
+                    .map(|error| format!("Not following changes: {error}"))
+            })
             .or_else(|| {
                 self.refresh_error
                     .as_ref()
@@ -763,6 +831,15 @@ impl DiffTab {
     }
 
     fn apply(&mut self, event: Event) {
+        // A new diff of the range is searched again.
+        let searched = matches!(event, Event::Diffed(_) | Event::Refreshed { .. });
+        self.apply_event(event);
+        if searched {
+            self.find_again(false);
+        }
+    }
+
+    fn apply_event(&mut self, event: Event) {
         match event {
             Event::Resolved { target, commits } => {
                 let ranges = target.ranges(&commits);
@@ -833,6 +910,8 @@ impl DiffTab {
                     widest: 0,
                     layout,
                 };
+                shown.hide_unmatched(self.filter.as_ref().and_then(FileFilter::query));
+                shown.current_file = shown.next_shown(0, 1).unwrap_or(0);
                 shown.lay_out();
                 ready.content = RangeContent::Shown(shown);
             }
@@ -852,6 +931,7 @@ impl DiffTab {
 
     /// Shows the diff tab's key bindings.
     pub fn show_help(&mut self, keys: &KeysConfig) {
+        self.open_error = None;
         self.help = Some(HelpOverlayState::for_mode(keys, BindingMode::Diff));
     }
 
@@ -873,7 +953,225 @@ impl DiffTab {
         }
     }
 
+    /// The file the person is on, at the line they're looking at, to open in an editor.
+    pub fn place(&self) -> Result<Place, String> {
+        let nothing = || "there's no file showing".to_owned();
+        let DiffState::Ready(ready) = &self.state else {
+            return Err(nothing());
+        };
+        let RangeContent::Shown(shown) = &ready.content else {
+            return Err(nothing());
+        };
+        if !ready.target.has_working_tree() {
+            return Err("only the files of a checkout can be opened".into());
+        }
+        let (file, line) = shown.place(self.viewport).ok_or_else(nothing)?;
+        let diff = &shown.files[file].diff;
+        let Some(new) = &diff.new else {
+            return Err(format!("{} was deleted", diff.path().display()));
+        };
+        let checkout = ready.target.root().to_path_buf();
+        let path = checkout.join(&new.path);
+        if !path.exists() {
+            return Err(format!(
+                "{} is no longer in the checkout",
+                new.path.display()
+            ));
+        }
+        // A commit's lines may have moved in the checkout since.
+        let line = match &ready.ranges[ready.range] {
+            Range::Commit(id) => ready
+                .target
+                .line_now(id, &new.path, line)
+                .map_err(|error| format!("{error:#}"))?,
+            Range::All | Range::Uncommitted => line,
+        };
+        Ok(Place {
+            checkout,
+            file: path,
+            line,
+        })
+    }
+
+    /// Opens the search field, empty, leaving the file filter as it is.
+    pub fn open_search(&mut self) {
+        self.open_error = None;
+        if let Some(filter) = &mut self.filter {
+            filter.editing = false;
+        }
+        self.search = Some(Search::default());
+    }
+
+    /// Opens the file filter's field, with what it kept, in place of the search.
+    pub fn open_filter(&mut self) {
+        self.open_error = None;
+        self.search = None;
+        self.filter.get_or_insert_with(FileFilter::default).editing = true;
+    }
+
+    /// Applies `action` to the file filter's field: typing filters again, accepting keeps the
+    /// filter and leaves the field, and closing drops the filter.
+    pub fn filter_action(&mut self, action: Action) {
+        let Some(filter) = &mut self.filter else {
+            return;
+        };
+        match action {
+            Action::Insert(character) => {
+                filter.input.insert_char(character);
+                self.filter_again();
+            }
+            Action::Edit(edit) if filter.input.apply(edit) => self.filter_again(),
+            Action::Accept if filter.query().is_some() => filter.editing = false,
+            Action::Accept | Action::CloseOverlay => {
+                self.filter = None;
+                self.filter_again();
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds pasted `text` to the file filter's field, then filters once.
+    pub fn filter_paste(&mut self, text: &str) {
+        let Some(filter) = &mut self.filter else {
+            return;
+        };
+        for character in text.chars().filter(|character| !character.is_control()) {
+            filter.input.insert_char(character);
+        }
+        self.filter_again();
+    }
+
+    /// Hides the files the filter leaves out and shows the rest from the top, keeping the
+    /// current file if it still shows.
+    fn filter_again(&mut self) {
+        let query = self
+            .filter
+            .as_ref()
+            .and_then(FileFilter::query)
+            .map(str::to_owned);
+        let Some(shown) = self.shown_mut() else {
+            return;
+        };
+        if !shown.hide_unmatched(query.as_deref()) {
+            return;
+        }
+        if shown
+            .files
+            .get(shown.current_file)
+            .is_none_or(|file| file.hidden)
+        {
+            shown.current_file = shown.next_shown(0, 1).unwrap_or(0);
+            shown.offset = 0;
+        }
+        shown.lay_out();
+        self.find_again(false);
+    }
+
+    /// Applies `action` to the open search: typing searches again from the top of the
+    /// screen, moving goes to the next or previous match, and closing ends the search.
+    pub fn search_action(&mut self, action: Action) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        match action {
+            Action::CloseOverlay => self.search = None,
+            Action::MoveSelection(by) => self.step_found(if by < 0 { -1 } else { 1 }),
+            Action::Insert(character) => {
+                search.input.insert_char(character);
+                self.find_again(true);
+            }
+            Action::Edit(edit) if search.input.apply(edit) => self.find_again(true),
+            _ => {}
+        }
+    }
+
+    /// Adds pasted `text` to the search's field, then searches once.
+    pub fn search_paste(&mut self, text: &str) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        for character in text.chars().filter(|character| !character.is_control()) {
+            search.input.insert_char(character);
+        }
+        self.find_again(true);
+    }
+
+    /// The range's diff, if it shows, and the search, if it is open.
+    fn shown_and_search(&mut self) -> (Option<&mut Shown>, Option<&mut Search>) {
+        let shown = match &mut self.state {
+            DiffState::Ready(ready) => match &mut ready.content {
+                RangeContent::Shown(shown) => Some(shown),
+                RangeContent::Loading(_) | RangeContent::Failed(_) => None,
+            },
+            _ => None,
+        };
+        (shown, self.search.as_mut())
+    }
+
+    /// Finds the search's text in the range showing again, making the first match at or
+    /// below the top of the screen current, and with `show`, scrolling to it.
+    fn find_again(&mut self, show: bool) {
+        let viewport = self.viewport;
+        let (shown, Some(search)) = self.shown_and_search() else {
+            return;
+        };
+        let Some(shown) = shown else {
+            search.found.clear();
+            search.current = None;
+            return;
+        };
+        // A file the filter leaves out has nothing to find, as it doesn't show.
+        search.found = search::find(
+            shown.files.iter().map(|file| {
+                if file.hidden {
+                    &FileContent::Binary
+                } else {
+                    &file.diff.content
+                }
+            }),
+            &search.input.text,
+        );
+        let top = shown.top_line();
+        search.current = search
+            .found
+            .iter()
+            .position(|found| found.line_key() >= top)
+            .or((!search.found.is_empty()).then_some(0));
+        if show && let Some(current) = search.current {
+            shown.show_found(&search.found[current], viewport);
+        }
+    }
+
+    /// Moves `by` matches on, round to the other end, and scrolls to the match.
+    fn step_found(&mut self, by: isize) {
+        let viewport = self.viewport;
+        let (Some(shown), Some(search)) = self.shown_and_search() else {
+            return;
+        };
+        let count = search.found.len();
+        if count == 0 {
+            return;
+        }
+        let current = match search.current {
+            Some(current) => current
+                .cast_signed()
+                .saturating_add(by)
+                .rem_euclid(count.cast_signed())
+                .cast_unsigned(),
+            None if by < 0 => count - 1,
+            None => 0,
+        };
+        search.current = Some(current);
+        shown.show_found(&search.found[current], viewport);
+    }
+
+    /// Shows why opening the file in an editor failed, until the person does something else.
+    pub fn show_open_error(&mut self, error: String) {
+        self.open_error = Some(error);
+    }
+
     pub fn act(&mut self, action: DiffAction) {
+        self.open_error = None;
         match action {
             DiffAction::NextRange => self.step_range(1),
             DiffAction::PreviousRange => self.step_range(-1),
@@ -949,9 +1247,19 @@ impl DiffTab {
             widest: 0,
             layout,
         };
+        shown.hide_unmatched(self.filter.as_ref().and_then(FileFilter::query));
+        let index_of = |shown: &Shown, path: &Path| {
+            shown
+                .files
+                .iter()
+                .position(|file| file.diff.path() == path && !file.hidden)
+        };
+        shown.current_file = current
+            .and_then(|path| index_of(&shown, &path))
+            .or_else(|| shown.next_shown(0, 1))
+            .unwrap_or(0);
         shown.lay_out();
-        let index_of = |path: &Path| shown.files.iter().position(|file| file.diff.path() == path);
-        shown.current_file = current.and_then(|path| index_of(&path)).unwrap_or(0);
+        let index_of = |path: &Path| index_of(&shown, path);
         if let Some((path, number, into)) = top
             && let Some(file) = index_of(&path)
             && let Some(header) = shown.file_row(file)
@@ -1019,6 +1327,29 @@ impl DiffTab {
 
 /// Scrolled right as far as it goes, the widest line still shows this many columns.
 const MIN_COLUMNS_SHOWN: usize = 20;
+/// The columns shown before a match scrolled back to.
+const MATCH_MARGIN: usize = 8;
+
+/// Where line `index` of `hunk` is in the new file: its own number, or for a removed line,
+/// that of the line now in its place.
+fn new_position(hunk: &Hunk, index: usize) -> u32 {
+    if let Some(number) = hunk.lines[index].new {
+        return number;
+    }
+    let before = hunk.lines[..index]
+        .iter()
+        .filter(|line| line.new.is_some())
+        .count();
+    // A hunk with no new lines starts after the line before it.
+    let first = if hunk.new_len == 0 {
+        hunk.new_start.saturating_add(1)
+    } else {
+        hunk.new_start
+    };
+    first
+        .saturating_add(u32::try_from(before).unwrap_or(u32::MAX))
+        .max(1)
+}
 
 fn max_offset(rows: usize, viewport: usize) -> usize {
     rows.saturating_sub(viewport)
@@ -1056,6 +1387,7 @@ impl ShownFile {
             added,
             removed,
             changes: None,
+            hidden: false,
         }
     }
 }
@@ -1063,11 +1395,31 @@ impl ShownFile {
 impl Shown {
     /// Lays the files out as rows, keeping what was at the top of the screen there: the same
     /// line, whichever layout it is now in, or else the same hunk or file.
+    /// Lays out the current file's rows, one file showing at a time, keeping the row at the
+    /// top of the screen where it is still laid out, and some of the widest line in view.
     fn lay_out(&mut self) {
         let anchor = self.rows.get(self.offset).copied();
         self.rows.clear();
         self.widest = 0;
-        for (index, file) in self.files.iter().enumerate() {
+        if self
+            .files
+            .get(self.current_file)
+            .is_none_or(|file| file.hidden)
+        {
+            // With every file filtered out, nothing shows.
+            let Some(file) = self.next_shown(0, 1) else {
+                self.offset = 0;
+                return;
+            };
+            self.current_file = file;
+        }
+        let current = self.current_file;
+        for (index, file) in self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index == current)
+        {
             self.rows.push(Row::File(index));
             let hunks = match &file.diff.content {
                 FileContent::Binary => {
@@ -1133,6 +1485,10 @@ impl Shown {
                 .or_else(|| self.file_row(anchor.file()))
                 .unwrap_or(0);
         }
+        self.offset = self.offset.min(self.rows.len().saturating_sub(1));
+        self.column = self
+            .column
+            .min(self.widest.saturating_sub(MIN_COLUMNS_SHOWN));
     }
 
     /// The line `row` shows by its number in the file: in the new file, or the old one for a
@@ -1160,6 +1516,144 @@ impl Shown {
                 new,
             } => line(file, hunk, new.or(old)?),
             Row::File(_) | Row::Note(..) | Row::Hunk { .. } => None,
+        }
+    }
+
+    /// The current file and the line in it, by its number in the new file, that the person is
+    /// looking at: the first changed line on screen, or else the first line on screen, or
+    /// else its first change. `None` without files.
+    fn place(&self, viewport: usize) -> Option<(usize, u32)> {
+        let file = self.current_file;
+        let shown_file = self.files.get(file).filter(|file| !file.hidden)?;
+        let FileContent::Text { hunks } = &shown_file.diff.content else {
+            return Some((file, 1));
+        };
+        let end = self.offset.saturating_add(viewport).min(self.rows.len());
+        let on_screen: Vec<(usize, usize)> = self.rows[self.offset.min(end)..end]
+            .iter()
+            .filter_map(|row| match *row {
+                Row::Line {
+                    file: of,
+                    hunk,
+                    line,
+                } if of == file => Some((hunk, line)),
+                Row::Pair {
+                    file: of,
+                    hunk,
+                    old,
+                    new,
+                } if of == file => Some((hunk, new.or(old)?)),
+                _ => None,
+            })
+            .collect();
+        let changed =
+            |&(hunk, line): &(usize, usize)| hunks[hunk].lines[line].kind != LineKind::Context;
+        let everywhere = || {
+            hunks
+                .iter()
+                .enumerate()
+                .flat_map(|(index, hunk)| (0..hunk.lines.len()).map(move |line| (index, line)))
+        };
+        let line = on_screen
+            .iter()
+            .copied()
+            .find(changed)
+            .or_else(|| on_screen.first().copied())
+            .or_else(|| everywhere().find(changed))
+            .map_or(1, |(hunk, line)| new_position(&hunks[hunk], line));
+        Some((file, line))
+    }
+
+    /// The line at the top of the screen, or the first after it, as a [`Found::line_key`];
+    /// a file or hunk header comes before its lines.
+    fn top_line(&self) -> (usize, usize, usize) {
+        self.rows[self.offset.min(self.rows.len())..]
+            .iter()
+            .find_map(|row| match *row {
+                Row::File(file) => Some((file, 0, 0)),
+                Row::Hunk { file, hunk } => Some((file, hunk, 0)),
+                Row::Line { file, hunk, line } => Some((file, hunk, line)),
+                Row::Pair {
+                    file,
+                    hunk,
+                    old,
+                    new,
+                } => Some((file, hunk, old.into_iter().chain(new).min()?)),
+                Row::Note(..) => None,
+            })
+            .unwrap_or((usize::MAX, 0, 0))
+    }
+
+    /// Scrolls `found` onto the screen, a third of the way down if it isn't on it, expanding
+    /// its file if it is collapsed, and makes its file current.
+    fn show_found(&mut self, found: &Found, viewport: usize) {
+        let Some(file) = self.files.get_mut(found.file) else {
+            return;
+        };
+        let collapsed = std::mem::replace(&mut file.collapsed, false);
+        if collapsed || self.current_file != found.file {
+            self.current_file = found.file;
+            self.offset = 0;
+            self.lay_out();
+        }
+        let Some(row) = self.rows.iter().position(|row| match *row {
+            Row::Line { file, hunk, line } => (file, hunk, line) == found.line_key(),
+            Row::Pair {
+                file,
+                hunk,
+                old,
+                new,
+            } => {
+                (file, hunk) == (found.file, found.hunk)
+                    && (old == Some(found.line) || new == Some(found.line))
+            }
+            _ => false,
+        }) else {
+            return;
+        };
+        self.current_file = found.file;
+        if row < self.offset || row >= self.offset + viewport {
+            self.offset = row
+                .saturating_sub(viewport / 3)
+                .min(max_offset(self.rows.len(), viewport));
+        }
+        // Scrolled right past the match, back to a little before it. How far right the screen
+        // reaches isn't known here, so a match beyond it is left for the person to scroll to.
+        if let FileContent::Text { hunks } = &self.files[found.file].diff.content {
+            let text = &hunks[found.hunk].lines[found.line].text;
+            let (_, widths) = crate::display::code_chars(text);
+            let start: usize = widths.iter().take(found.chars.start).sum();
+            if start < self.column {
+                self.column = start.saturating_sub(MATCH_MARGIN);
+            }
+        }
+    }
+
+    /// Hides the files whose paths don't match `filter` by the picker's fuzzy matching, or
+    /// none without one. Returns whether that changed which files show.
+    fn hide_unmatched(&mut self, filter: Option<&str>) -> bool {
+        let matcher = SkimMatcherV2::default();
+        let mut changed = false;
+        for file in &mut self.files {
+            let hidden = filter.is_some_and(|filter| {
+                matcher
+                    .fuzzy_match(&file.diff.path().to_string_lossy(), filter)
+                    .is_none()
+            });
+            changed |= file.hidden != hidden;
+            file.hidden = hidden;
+        }
+        changed
+    }
+
+    /// The first file from `from` on, stepping by `step`, that the filter leaves showing.
+    fn next_shown(&self, from: usize, step: isize) -> Option<usize> {
+        let mut file = from;
+        loop {
+            if !self.files.get(file)?.hidden {
+                return Some(file);
+            }
+            file = file.checked_add_signed(step)?;
         }
     }
 
@@ -1192,39 +1686,32 @@ impl Shown {
                 scroll_to(self, self.offset.saturating_add_signed(pages * page));
             }
             DiffAction::Top => scroll_to(self, 0),
-            DiffAction::Bottom => {
-                scroll_to(self, last);
-                self.current_file = self.files.len().saturating_sub(1);
-            }
+            DiffAction::Bottom => scroll_to(self, last),
             DiffAction::NextFile => {
-                self.show_file(
-                    (self.current_file + 1).min(self.files.len().saturating_sub(1)),
-                    viewport,
-                );
+                if let Some(file) = self.next_shown(self.current_file + 1, 1) {
+                    self.show_file(file);
+                }
             }
             DiffAction::PreviousFile => {
-                // From below its header, back to the current file's header; from its header,
-                // to the file before.
-                let header = self.file_row(self.current_file);
-                let file = if header.is_some_and(|header| header < self.offset) {
-                    self.current_file
-                } else {
-                    self.current_file.saturating_sub(1)
-                };
-                self.show_file(file, viewport);
+                if let Some(file) = self
+                    .current_file
+                    .checked_sub(1)
+                    .and_then(|file| self.next_shown(file, -1))
+                {
+                    self.show_file(file);
+                }
             }
-            DiffAction::ShowFile(file) => self.show_file(file, viewport),
+            DiffAction::ShowFile(file) => self.show_file(file),
             DiffAction::ToggleFile(file) => {
                 let index = file.unwrap_or(self.current_file);
-                let Some(file) = self.files.get_mut(index) else {
+                let Some(file) = self.files.get_mut(index).filter(|file| !file.hidden) else {
                     return;
                 };
                 if !matches!(&file.diff.content, FileContent::Text { hunks } if !hunks.is_empty()) {
                     return;
                 }
                 file.collapsed = !file.collapsed;
-                self.lay_out();
-                self.show_file(index, viewport);
+                self.show_file(index);
             }
             DiffAction::NextRange | DiffAction::PreviousRange | DiffAction::SelectRange(_) => {
                 unreachable!("the tab changes range")
@@ -1232,21 +1719,15 @@ impl Shown {
         }
     }
 
-    /// Makes `file` current, scrolling its header to the top unless all of it is on screen.
-    fn show_file(&mut self, file: usize, viewport: usize) {
-        let Some(header) = self.file_row(file) else {
+    /// Shows `file`, from its top, unless the filter leaves it out.
+    fn show_file(&mut self, file: usize) {
+        if self.files.get(file).is_none_or(|file| file.hidden) {
             return;
-        };
-        self.current_file = file;
-        let end = self
-            .rows
-            .iter()
-            .rposition(|row| row.file() == file)
-            .map_or(header, |last| last + 1);
-        let on_screen = header >= self.offset && end <= self.offset + viewport;
-        if !on_screen {
-            self.offset = header.min(max_offset(self.rows.len(), viewport));
         }
+        self.current_file = file;
+        self.offset = 0;
+        self.lay_out();
+        self.offset = 0;
     }
 }
 

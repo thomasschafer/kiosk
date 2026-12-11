@@ -112,7 +112,7 @@ fn the_tab_shows_everything_first_then_switches_range_on_request() {
 }
 
 #[test]
-fn files_lay_out_as_headers_hunks_and_lines_and_lockfiles_start_collapsed() {
+fn one_file_lays_out_at_a_time_as_its_header_hunks_and_lines_and_lockfiles_start_collapsed() {
     let temp = feature_repo();
     fs::write(temp.path().join("Cargo.lock"), "lock\n".repeat(10)).unwrap();
     let mut tab = DiffTab::new(Some(temp.path().to_path_buf()), DiffLayout::Unified);
@@ -124,11 +124,12 @@ fn files_lay_out_as_headers_hunks_and_lines_and_lockfiles_start_collapsed() {
         shown.files[0].collapse_reason,
         Some(CollapseReason::Generated)
     );
+    assert_eq!(shown.rows, [Row::File(0), Row::Note(0, Note::Collapsed)]);
+    tab.act(DiffAction::NextFile);
+    let shown = tab.shown().unwrap();
     assert_eq!(
-        shown.rows[..6],
+        shown.rows[..4],
         [
-            Row::File(0),
-            Row::Note(0, Note::Collapsed),
             Row::File(1),
             Row::Hunk { file: 1, hunk: 0 },
             Row::Line {
@@ -143,6 +144,11 @@ fn files_lay_out_as_headers_hunks_and_lines_and_lockfiles_start_collapsed() {
             },
         ]
     );
+    assert!(
+        shown.rows.iter().all(|row| row.file() == 1),
+        "only the current file"
+    );
+    tab.act(DiffAction::PreviousFile);
     tab.act(DiffAction::ToggleFile(Some(0)));
     let shown = tab.shown().unwrap();
     assert!(!shown.files[0].collapsed);
@@ -200,7 +206,7 @@ fn leaving_a_range_stops_its_worker() {
 }
 
 #[test]
-fn moving_between_files_that_all_fit_changes_the_current_file_without_scrolling() {
+fn moving_between_files_shows_each_from_its_top() {
     let temp = feature_repo();
     let mut tab = DiffTab::new(Some(temp.path().to_path_buf()), DiffLayout::Unified);
     tab.set_viewport(100);
@@ -236,6 +242,8 @@ fn a_missing_final_newline_gets_a_note_after_its_line() {
         .iter()
         .position(|file| file.diff.path() == Path::new("b.rs"))
         .unwrap();
+    tab.act(DiffAction::ShowFile(b));
+    let shown = tab.shown().unwrap();
     let rows = shown
         .rows
         .iter()
@@ -274,6 +282,8 @@ fn scrolling_sideways_stops_with_some_of_the_widest_line_still_shown() {
     let mut tab = DiffTab::new(Some(temp.path().to_path_buf()), DiffLayout::Unified);
     tab.start();
     wait(&mut tab, highlighted);
+    assert_eq!(paths(&tab), ["a.rs", "b.rs", "wide.rs"]);
+    tab.act(DiffAction::ShowFile(2));
     let column = |tab: &DiffTab| tab.shown().unwrap().column;
     tab.act(DiffAction::ScrollColumns(-8));
     assert_eq!(column(&tab), 0);
@@ -311,8 +321,19 @@ fn sideways_scrolling_reaches_the_end_of_a_line_whose_controls_show_as_escapes()
     let mut tab = DiffTab::new(Some(temp.path().to_path_buf()), DiffLayout::Unified);
     tab.start();
     wait(&mut tab, highlighted);
+    let escapes = paths(&tab)
+        .iter()
+        .position(|path| path == "escapes.txt")
+        .unwrap();
+    tab.act(DiffAction::ShowFile(escapes));
     tab.act(DiffAction::ScrollColumns(1000));
     assert_eq!(tab.shown().unwrap().column, 180 - MIN_COLUMNS_SHOWN);
+    tab.act(DiffAction::PreviousFile);
+    assert_eq!(
+        tab.shown().unwrap().column,
+        0,
+        "a file with shorter lines starts within them"
+    );
 }
 
 #[test]
@@ -534,5 +555,460 @@ fn switching_range_mid_refresh_keeps_what_the_refresh_was_for() {
     else {
         panic!("{:?}", tab.changes);
     };
-    assert_eq!(paths, &[path]);
+    // The watch may have added changes of its own, such as git writing objects.
+    assert!(paths.contains(&path), "{paths:?}");
+}
+
+#[test]
+fn opening_in_an_editor_goes_to_the_change_being_looked_at() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    init_test_repo(dir);
+    let original = (1..=40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    commit(dir, "long.txt", &original);
+    commit(dir, "gone.txt", "bye\n");
+    fs::write(
+        dir.join("long.txt"),
+        original
+            .replace("line 5\n", "line five\n")
+            .replace("line 30\n", "line thirty\n"),
+    )
+    .unwrap();
+    fs::remove_file(dir.join("gone.txt")).unwrap();
+    let mut tab = DiffTab::new(Some(dir.to_path_buf()), DiffLayout::Unified);
+    tab.set_viewport(8);
+    tab.start();
+    wait(&mut tab, highlighted);
+    tab.act(DiffAction::SelectRange(1));
+    wait(&mut tab, highlighted);
+    assert_eq!(paths(&tab), ["gone.txt", "long.txt"]);
+
+    let error = tab.place().unwrap_err();
+    assert_eq!(error, "gone.txt was deleted");
+
+    tab.act(DiffAction::NextFile);
+    let place = tab.place().unwrap();
+    assert_eq!(place.file, place.checkout.join("long.txt"));
+    assert_eq!(
+        place.line, 5,
+        "the first change on screen, though context is above it"
+    );
+
+    let second_hunk = tab
+        .shown()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|row| matches!(row, Row::Hunk { file: 1, hunk: 1 }))
+        .unwrap();
+    let offset = tab.shown().unwrap().offset;
+    tab.act(DiffAction::Scroll((second_hunk + 1 - offset).cast_signed()));
+    assert!(top_text(&tab).starts_with("line 2"), "{}", top_text(&tab));
+    assert_eq!(tab.place().unwrap().line, 30);
+    tab.toggle_layout();
+    assert_eq!(tab.shown().unwrap().layout, DiffLayout::SideBySide);
+    assert_eq!(tab.place().unwrap().line, 30);
+
+    fs::remove_file(dir.join("long.txt")).unwrap();
+    assert_eq!(
+        tab.place().unwrap_err(),
+        "long.txt is no longer in the checkout"
+    );
+}
+
+#[test]
+fn an_error_opening_the_editor_shows_until_the_person_moves_on() {
+    let mut tab = DiffTab::new(None, DiffLayout::Unified);
+    assert_eq!(tab.place().unwrap_err(), "there's no file showing");
+    tab.show_open_error("no editor".into());
+    assert_eq!(
+        tab.notice().as_deref(),
+        Some("Couldn't open the file: no editor")
+    );
+    tab.act(DiffAction::Scroll(1));
+    assert_eq!(tab.notice(), None);
+}
+
+fn hunk(new_start: u32, new_len: u32, kinds: &[LineKind]) -> Hunk {
+    let mut old = 1;
+    let mut new = new_start;
+    let lines = kinds
+        .iter()
+        .map(|&kind| {
+            let (old_number, new_number) = match kind {
+                LineKind::Context => (Some(old), Some(new)),
+                LineKind::Removed => (Some(old), None),
+                LineKind::Added => (None, Some(new)),
+            };
+            old += u32::from(old_number.is_some());
+            new += u32::from(new_number.is_some());
+            super::super::Line {
+                kind,
+                old: old_number,
+                new: new_number,
+                text: String::new(),
+                missing_newline: false,
+            }
+        })
+        .collect();
+    Hunk {
+        old_start: 1,
+        old_len: 0,
+        new_start,
+        new_len,
+        section: String::new(),
+        lines,
+    }
+}
+
+#[test]
+fn a_removed_line_opens_at_the_line_now_in_its_place() {
+    use LineKind::{Added, Context, Removed};
+    let middle = hunk(
+        7,
+        6,
+        &[
+            Context, Context, Context, Removed, Context, Context, Context,
+        ],
+    );
+    assert_eq!(new_position(&middle, 2), 9);
+    assert_eq!(new_position(&middle, 3), 10);
+    assert_eq!(new_position(&middle, 4), 10);
+    let replaced = hunk(4, 2, &[Removed, Removed, Added, Added]);
+    assert_eq!(new_position(&replaced, 0), 4);
+    assert_eq!(new_position(&replaced, 1), 4);
+    // Everything after line 12 was removed, and from the top of a file that is now empty.
+    assert_eq!(new_position(&hunk(12, 0, &[Removed, Removed]), 1), 13);
+    assert_eq!(new_position(&hunk(0, 0, &[Removed]), 0), 1);
+}
+
+#[test]
+fn searching_goes_through_the_matches_expanding_files_and_follows_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    init_test_repo(dir);
+    let original = (1..=40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    commit(dir, "a.txt", &original);
+    let edited = original
+        .replace("line 3\n", "needle one\n")
+        .replace("line 30\n", "Needle two\n");
+    fs::write(dir.join("a.txt"), &edited).unwrap();
+    fs::write(dir.join("Cargo.lock"), "needle three\n").unwrap();
+    let mut tab = DiffTab::new(Some(dir.to_path_buf()), DiffLayout::Unified);
+    tab.set_viewport(6);
+    tab.start();
+    wait(&mut tab, highlighted);
+    tab.act(DiffAction::SelectRange(1));
+    wait(&mut tab, highlighted);
+    assert_eq!(paths(&tab), ["Cargo.lock", "a.txt"]);
+    assert!(tab.shown().unwrap().files[0].collapsed);
+
+    tab.open_search();
+    for character in "needle".chars() {
+        tab.search_action(Action::Insert(character));
+    }
+    let current = |tab: &DiffTab| {
+        let search = tab.search.as_ref().unwrap();
+        let found = &search.found[search.current.unwrap()];
+        (found.file, found.line_key(), search.found.len())
+    };
+    let on_screen = |tab: &DiffTab| {
+        let shown = tab.shown().unwrap();
+        let search = tab.search.as_ref().unwrap();
+        let found = &search.found[search.current.unwrap()];
+        shown.rows[shown.offset..(shown.offset + 6).min(shown.rows.len())]
+            .iter()
+            .any(|row| matches!(*row, Row::Line { file, hunk, line } if (file, hunk, line) == found.line_key()))
+    };
+    assert_eq!(current(&tab).0, 0);
+    assert_eq!(
+        current(&tab).2,
+        3,
+        "case is ignored for a query in lower case"
+    );
+    assert!(
+        !tab.shown().unwrap().files[0].collapsed,
+        "a match in a collapsed file expands it"
+    );
+    assert!(on_screen(&tab));
+
+    tab.search_action(Action::MoveSelection(1));
+    assert_eq!(current(&tab).0, 1);
+    assert_eq!(tab.shown().unwrap().current_file, 1);
+    assert!(on_screen(&tab));
+    tab.search_action(Action::MoveSelection(1));
+    assert!(on_screen(&tab));
+    let last = current(&tab).1;
+    tab.search_action(Action::MoveSelection(1));
+    assert_eq!(
+        current(&tab).0,
+        0,
+        "moving on from the last match goes to the first"
+    );
+    tab.search_action(Action::MoveSelection(-1));
+    assert_eq!(current(&tab).1, last);
+
+    tab.search_action(Action::Insert('X'));
+    assert_eq!(tab.search.as_ref().unwrap().found, []);
+    assert_eq!(tab.search.as_ref().unwrap().current, None);
+    tab.search_action(Action::Edit(crate::state::TextEdit::Backspace));
+    assert_eq!(current(&tab).2, 3);
+
+    fs::write(
+        dir.join("a.txt"),
+        edited.replace("line 20\n", "needle four\n"),
+    )
+    .unwrap();
+    wait(&mut tab, |tab| {
+        tab.search
+            .as_ref()
+            .is_some_and(|search| search.found.len() == 4)
+    });
+
+    tab.search_action(Action::CloseOverlay);
+    assert!(tab.search.is_none());
+}
+
+#[test]
+fn a_match_left_of_the_screen_is_scrolled_back_to_and_a_paste_searches_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    init_test_repo(dir);
+    commit(dir, "a.txt", "start\n");
+    fs::write(
+        dir.join("a.txt"),
+        format!("\tfind me {}\n", "x".repeat(200)),
+    )
+    .unwrap();
+    let mut tab = DiffTab::new(Some(dir.to_path_buf()), DiffLayout::Unified);
+    tab.set_viewport(10);
+    tab.start();
+    wait(&mut tab, highlighted);
+    tab.act(DiffAction::ScrollColumns(100));
+    assert_eq!(tab.shown().unwrap().column, 100);
+
+    tab.open_search();
+    tab.search_paste("me\u{7}");
+    let search = tab.search.as_ref().unwrap();
+    assert_eq!(search.input.text, "me", "control characters aren't typed");
+    assert_eq!(search.current, Some(0));
+    // `me` starts at column 9, after the tab's four columns and `find `.
+    assert_eq!(tab.shown().unwrap().column, 1);
+}
+
+#[test]
+fn the_file_filter_shows_only_matching_files_and_is_kept_or_dropped() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    init_test_repo(dir);
+    for name in ["src/app.rs", "src/lib.rs", "docs/guide.md", "src/main.rs"] {
+        fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        fs::write(dir.join(name), format!("token in {name}\n")).unwrap();
+    }
+    let mut tab = DiffTab::new(Some(dir.to_path_buf()), DiffLayout::Unified);
+    tab.set_viewport(20);
+    tab.start();
+    wait(&mut tab, highlighted);
+    tab.act(DiffAction::SelectRange(1));
+    wait(&mut tab, highlighted);
+    assert_eq!(
+        paths(&tab),
+        ["docs/guide.md", "src/app.rs", "src/lib.rs", "src/main.rs"]
+    );
+    let shown_paths = |tab: &DiffTab| {
+        tab.shown()
+            .unwrap()
+            .files
+            .iter()
+            .filter(|file| !file.hidden)
+            .map(|file| file.diff.path().display().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    tab.open_filter();
+    for character in "srs".chars() {
+        tab.filter_action(Action::Insert(character));
+    }
+    assert_eq!(
+        shown_paths(&tab),
+        ["src/app.rs", "src/lib.rs", "src/main.rs"]
+    );
+    assert_eq!(tab.shown().unwrap().current_file, 1, "the first file left");
+    let retype = |tab: &mut DiffTab, text: &str| {
+        tab.filter_action(Action::Edit(crate::state::TextEdit::Clear));
+        for character in text.chars() {
+            tab.filter_action(Action::Insert(character));
+        }
+    };
+    retype(&mut tab, "main");
+    assert_eq!(shown_paths(&tab), ["src/main.rs"]);
+    retype(&mut tab, "zzz");
+    assert_eq!(shown_paths(&tab), Vec::<String>::new());
+    retype(&mut tab, "srs");
+
+    tab.filter_action(Action::Accept);
+    assert!(!tab.filter.as_ref().unwrap().editing, "the filter is kept");
+    tab.act(DiffAction::NextFile);
+    assert_eq!(tab.shown().unwrap().current_file, 2);
+    tab.act(DiffAction::NextFile);
+    tab.act(DiffAction::NextFile);
+    assert_eq!(
+        tab.shown().unwrap().current_file,
+        3,
+        "no further than the last shown"
+    );
+    tab.act(DiffAction::PreviousFile);
+    assert_eq!(tab.shown().unwrap().current_file, 2);
+    tab.act(DiffAction::PreviousFile);
+    tab.act(DiffAction::PreviousFile);
+    assert_eq!(
+        tab.shown().unwrap().current_file,
+        1,
+        "not back to a hidden file"
+    );
+
+    tab.open_search();
+    for character in "token".chars() {
+        tab.search_action(Action::Insert(character));
+    }
+    assert_eq!(
+        tab.search.as_ref().unwrap().found.len(),
+        3,
+        "only the files that show are searched"
+    );
+    tab.search_action(Action::CloseOverlay);
+
+    fs::write(dir.join("src/new.rs"), "new\n").unwrap();
+    fs::write(dir.join("docs/more.md"), "more\n").unwrap();
+    wait(&mut tab, |tab| {
+        tab.shown().is_some_and(|shown| shown.files.len() == 6)
+    });
+    assert_eq!(
+        shown_paths(&tab),
+        ["src/app.rs", "src/lib.rs", "src/main.rs", "src/new.rs"],
+        "the filter applies to a refreshed diff"
+    );
+
+    tab.open_filter();
+    assert!(tab.filter.as_ref().unwrap().editing);
+    assert_eq!(tab.filter.as_ref().unwrap().input.text, "srs");
+    tab.filter_action(Action::CloseOverlay);
+    assert!(tab.filter.is_none());
+    assert_eq!(shown_paths(&tab).len(), 6);
+
+    tab.open_filter();
+    tab.filter_action(Action::Accept);
+    assert!(tab.filter.is_none(), "an empty filter isn't kept");
+}
+
+#[test]
+fn filtering_out_the_wide_lines_brings_the_code_back_into_view_and_a_hidden_file_is_left_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    init_test_repo(dir);
+    fs::write(dir.join("wide.txt"), format!("{}\n", "x".repeat(300))).unwrap();
+    fs::write(dir.join("short.txt"), "short line\n").unwrap();
+    let mut tab = DiffTab::new(Some(dir.to_path_buf()), DiffLayout::Unified);
+    tab.start();
+    wait(&mut tab, highlighted);
+    tab.act(DiffAction::ShowFile(1));
+    tab.act(DiffAction::ScrollColumns(200));
+    assert_eq!(tab.shown().unwrap().column, 200);
+    tab.open_filter();
+    for character in "short".chars() {
+        tab.filter_action(Action::Insert(character));
+    }
+    assert_eq!(tab.shown().unwrap().column, 0);
+
+    tab.filter_action(Action::Insert('z'));
+    assert!(tab.shown().unwrap().files.iter().all(|file| file.hidden));
+    assert_eq!(
+        tab.place().unwrap_err(),
+        "there's no file showing",
+        "a hidden file isn't opened"
+    );
+    tab.act(DiffAction::ToggleFile(None));
+    assert!(
+        tab.shown()
+            .unwrap()
+            .files
+            .iter()
+            .all(|file| !file.collapsed),
+        "nor collapsed"
+    );
+}
+
+#[test]
+fn ranges_say_how_far_ahead_the_branch_is_and_uncommitted_needs_no_more() {
+    let temp = feature_repo();
+    let mut tab = DiffTab::new(Some(temp.path().to_path_buf()), DiffLayout::Unified);
+    tab.start();
+    wait(&mut tab, highlighted);
+    let view = crate::view::diff::diff(&mut tab, &crate::config::KeysConfig::default(), 10);
+    let ranges: Vec<_> = view
+        .ranges
+        .iter()
+        .map(|range| (range.label.as_str(), range.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        ranges[..2],
+        [
+            ("All changes", Some("2 commits ahead of main + uncommitted")),
+            ("Uncommitted", None),
+        ]
+    );
+}
+
+#[test]
+fn scrolling_and_paging_stay_within_the_file_showing() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    init_test_repo(dir);
+    let lines = |count: usize| {
+        (1..=count)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    fs::write(dir.join("a.txt"), lines(30)).unwrap();
+    fs::write(dir.join("b.txt"), lines(5)).unwrap();
+    let mut tab = DiffTab::new(Some(dir.to_path_buf()), DiffLayout::Unified);
+    tab.set_viewport(10);
+    tab.start();
+    wait(&mut tab, highlighted);
+    let in_a = |tab: &DiffTab| {
+        let shown = tab.shown().unwrap();
+        shown.current_file == 0 && shown.rows.iter().all(|row| row.file() == 0)
+    };
+    for _ in 0..5 {
+        tab.act(DiffAction::Page(1));
+    }
+    assert!(in_a(&tab));
+    let rows = tab.shown().unwrap().rows.len();
+    assert_eq!(
+        tab.shown().unwrap().offset,
+        rows - 10,
+        "at the end of a.txt"
+    );
+    tab.act(DiffAction::Scroll(50));
+    tab.act(DiffAction::Bottom);
+    assert!(in_a(&tab), "the end of the file, not the next");
+    tab.act(DiffAction::NextFile);
+    let shown = tab.shown().unwrap();
+    assert_eq!((shown.current_file, shown.offset), (1, 0));
+    tab.act(DiffAction::Page(-3));
+    assert_eq!(
+        tab.shown().unwrap().current_file,
+        1,
+        "nor back into the one before"
+    );
 }

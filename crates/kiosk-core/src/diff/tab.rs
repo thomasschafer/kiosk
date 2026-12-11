@@ -1206,14 +1206,12 @@ impl DiffTab {
                 .get(file)
                 .map(|file| file.diff.path().to_path_buf())
         };
-        let collapsed = old
-            .map(|old| {
-                old.files
-                    .iter()
-                    .map(|file| (file.diff.path().to_path_buf(), file.collapsed))
-                    .collect::<std::collections::HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let collapsed = old.map_or_default(|old| {
+            old.files
+                .iter()
+                .map(|file| (file.diff.path().to_path_buf(), file.collapsed))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         let current = old.and_then(|old| path_of(old, old.current_file));
         // The file at the top of the screen, the line there if it is one, and how far into
         // the file's rows the screen starts.

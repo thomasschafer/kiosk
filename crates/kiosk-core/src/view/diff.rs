@@ -531,8 +531,7 @@ fn shown_line(
 fn note_text(file: &ShownFile, note: Note, keys: &KeysConfig) -> String {
     let expand = keys
         .diff_key(Command::ToggleFile)
-        .map(|key| format!(" ({key} to show it)"))
-        .unwrap_or_default();
+        .map_or_default(|key| format!(" ({key} to show it)"));
     match note {
         Note::Binary => "Binary file, not shown".into(),
         Note::NoNewline => "No newline at end of file".into(),

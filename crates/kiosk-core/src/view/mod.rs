@@ -661,9 +661,7 @@ fn matches_in<const N: usize>(query: &str, parts: [&str; N]) -> [Vec<usize>; N] 
 pub fn branch_list(state: &mut AppState, keys: &KeysConfig, viewport_rows: usize) -> ListView {
     let context = state.branch_context();
     let repo_name = context.map_or_else(|| "?".to_owned(), |context| context.repo_name.clone());
-    let repo_path = context
-        .map(|context| context.repo_path.clone())
-        .unwrap_or_default();
+    let repo_path = context.map_or_default(|context| context.repo_path.clone());
     let main_checkout = main_checkout(state);
     let creates = creates_branch(state, keys);
     let view = &mut state.branch_view;

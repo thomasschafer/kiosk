@@ -201,8 +201,7 @@ pub fn commits(root: &Path, from: &ObjectId, to: &ObjectId) -> Result<Vec<Commit
     let output = String::from_utf8_lossy(&output.stdout);
     let fields = output
         .strip_suffix('\0')
-        .map(|records| records.split('\0').collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|records| records.split('\0').collect::<Vec<_>>());
     if !fields.len().is_multiple_of(FIELDS) {
         bail!(
             "git log wrote {} fields, not a whole number of commits",
